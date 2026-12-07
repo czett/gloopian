@@ -1,16 +1,20 @@
-import discord
-from discord.ext import commands
-from responses import handle_response
-from dotenv import load_dotenv
-import os, random, time, asyncio
-from discord.ui import Button, View
 import asyncio
-import tempfile, edge_tts
-import requests, html
-from groq import Client
-from datetime import datetime
+import html
+import os
+import random
+import shutil
+import tempfile
+from datetime import date, datetime
 
-asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+import discord
+import edge_tts
+import requests
+from discord.ext import commands
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+from responses import handle_response
 
 intents = discord.Intents.default()
 intents.messages = True
@@ -21,8 +25,10 @@ intents.members = True
 bot = commands.Bot(command_prefix='?', intents=intents)
 
 load_dotenv()
-groq_api_key = os.getenv("GROQ_API_KEY")
-client = Client(api_key=groq_api_key)
+FFMPEG_EXECUTABLE = os.getenv("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+gemini_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
 
 # Ordner für Sounds
 PUBLIC_SOUNDS_DIR = "sounds/public"
@@ -59,6 +65,15 @@ async def try_delete_message(ctx):
     except (discord.Forbidden, discord.HTTPException):
         pass
 
+async def wait_for_dave(vc, timeout: float = 2.0) -> None:
+    """Wartet kurz auf den DAVE-E2EE-Handshake, falls das Protokoll aktiv ist."""
+    conn = getattr(vc, "_connection", None)
+    if not conn or getattr(conn, "dave_protocol_version", 0) == 0:
+        return
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not conn.can_encrypt and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+
 async def tts_play(ctx, text: str, voice="de-DE-ConradNeural"):
     if ctx.author.voice is None:
         await ctx.send("Du musst in einem Sprachkanal sein!")
@@ -77,12 +92,21 @@ async def tts_play(ctx, text: str, voice="de-DE-ConradNeural"):
     communicate = edge_tts.Communicate(text, voice)
     await communicate.save(filepath)
 
+    def cleanup(error):
+        if error:
+            print(f"Voice playback error: {error}")
+        try:
+            os.remove(filepath)
+        except OSError:
+            pass
+
+    await wait_for_dave(ctx.voice_client)
     ctx.voice_client.stop()
     audio_source = discord.FFmpegPCMAudio(
-        executable="C:\\Users\\reala\\Desktop\\Colin\\coding\\FFmpeg\\bin\\ffmpeg.exe",
+        executable=FFMPEG_EXECUTABLE,
         source=filepath
     )
-    ctx.voice_client.play(audio_source)
+    ctx.voice_client.play(audio_source, after=cleanup)
 
 @bot.event
 async def on_ready():
@@ -119,29 +143,42 @@ async def nick(ctx, member: discord.Member, *, new_nickname: str = None):
 @bot.command()
 async def join(ctx):
   await try_delete_message(ctx)
+  if ctx.author.voice is None:
+    await ctx.send("Du musst in einem Sprachkanal sein!")
+    return
   channel = ctx.author.voice.channel
-  vc = await channel.connect()
+  if ctx.voice_client is not None:
+    await ctx.voice_client.move_to(channel)
+  else:
+    await channel.connect()
 
 @bot.command()
 async def innerjoin(ctx):
+  if ctx.author.voice is None:
+    await ctx.send("Du musst in einem Sprachkanal sein!")
+    return
   channel = ctx.author.voice.channel
-  vc = await channel.connect()
+  if ctx.voice_client is not None:
+    await ctx.voice_client.move_to(channel)
+  else:
+    await channel.connect()
 
 @bot.command()
 async def play(ctx, option="", stay="y"):
     await try_delete_message(ctx)
-    # Beide Dicts zusammenführen → alle Sounds sind spielbar
-    all_sounds = {**audio_files, **hidden_files}
+    public_sounds, secret_sounds = load_sounds()
+    all_sounds = {k.lower(): v for k, v in {**public_sounds, **secret_sounds}.items()}
 
     if not option:
         await ctx.send("'?play <soundname>' oder '?sounds' für die sichtbare Liste")
         return
 
-    if option not in all_sounds:
+    key = option.lower()
+    if key not in all_sounds:
         await ctx.send(f"Den Sound '{option}' gibt es nicht. Benutze '?sounds' für die sichtbaren Sounds.")
         return
 
-    filepath = all_sounds[option]
+    filepath = all_sounds[key]
 
     if ctx.author.voice is None:
         await ctx.send("Du musst in einem Sprachkanal sein!")
@@ -150,9 +187,10 @@ async def play(ctx, option="", stay="y"):
     if ctx.voice_client is None:
         await ctx.author.voice.channel.connect()
 
+    await wait_for_dave(ctx.voice_client)
     ctx.voice_client.stop()
     audio_source = discord.FFmpegPCMAudio(
-        executable="C:\\Users\\reala\\Desktop\\Colin\\coding\\FFmpeg\\bin\\ffmpeg.exe",
+        executable=FFMPEG_EXECUTABLE,
         source=filepath
     )
 
@@ -160,25 +198,46 @@ async def play(ctx, option="", stay="y"):
         async def leave_channel():
             if ctx.voice_client is not None:
                 await ctx.voice_client.disconnect()
-        ctx.voice_client.play(audio_source, after=lambda e: bot.loop.create_task(leave_channel()))
+        ctx.voice_client.play(
+            audio_source,
+            after=lambda e: asyncio.run_coroutine_threadsafe(leave_channel(), bot.loop)
+        )
     else:
         ctx.voice_client.play(audio_source)
 
 @bot.command()
 async def leave(ctx):
   await try_delete_message(ctx)
-  await ctx.voice_client.disconnect()
+  if ctx.voice_client is not None:
+    await ctx.voice_client.disconnect()
+  else:
+    await ctx.send("Ich bin in keinem Sprachkanal.")
 
 @bot.command()
 async def sounds(ctx):
     await try_delete_message(ctx)
-    sound_list = "\n".join(f"- {name}" for name in audio_files.keys())
-    await ctx.send(f"**Verfügbare Sounds:**\n{sound_list}")
+    public_sounds, _ = load_sounds()
+    if not public_sounds:
+        await ctx.send("Keine öffentlichen Sounds gefunden.")
+        return
+
+    names = sorted(public_sounds.keys(), key=str.lower)
+    formatted = ", ".join(f"`{name}`" for name in names)
+    embed = discord.Embed(
+        title=f"Verfügbare Sounds ({len(names)})",
+        description=formatted[:4096],
+        color=discord.Color.blurple(),
+    )
+    await ctx.send(embed=embed)
 
 def run_discord_bot():
   load_dotenv()
-  TOKEN = os.getenv("DISCORD_TOKEN")
-  bot.run(TOKEN)
+  token = os.getenv("DISCORD_TOKEN")
+  if not token:
+    raise RuntimeError(
+        "DISCORD_TOKEN ist nicht gesetzt! Bitte .env anlegen oder DISCORD_TOKEN als Umgebungsvariable setzen."
+    )
+  bot.run(token)
 
 @bot.command()
 async def tts(ctx, *, text: str):
@@ -238,8 +297,6 @@ async def luftdruck(ctx):
     else:
         await ctx.send("es gibt im moment keinen Luftdruck")
 
-from datetime import date
-
 @bot.command()
 async def michlgeburtstag(ctx):
     await try_delete_message(ctx)
@@ -259,7 +316,7 @@ async def johannesauto(ctx):
     ziel = date(heute.year, 12, 3)
 
     if heute > ziel:
-        ziel = date(heute.year + 1, 5, 13)
+        ziel = date(heute.year + 1, 12, 3)
 
     tage = (ziel - heute).days
     await tts_play(ctx, f"Es sind noch {tage} Tage bis Johannes Auto fahren darf.")
@@ -270,13 +327,17 @@ chat_memory = {}  # key: user_id oder channel_id, value: Liste von Nachrichten
 @bot.command()
 async def ai(ctx, *, prompt: str):
     await try_delete_message(ctx)
+    if gemini_client is None:
+        await ctx.send("GEMINI_API_KEY ist nicht gesetzt. Bitte in der `.env`-Datei konfigurieren.")
+        return
+
     user_id = ctx.author.id
 
     # Memory initialisieren, falls noch nicht vorhanden
     if user_id not in chat_memory:
         chat_memory[user_id] = []
 
-    # Prüfen, ob "--text" im Prompt ist
+    # Prüfen, ob "-t" am Ende des Prompts ist
     text_only = False
     if prompt.endswith("-t"):
         text_only = True
@@ -294,17 +355,23 @@ async def ai(ctx, *, prompt: str):
 
     # Vorherige Konversation anhängen
     conversation = "\n".join(chat_memory[user_id][-10:])  # nur die letzten 10 Nachrichten
-    full_prompt = prefix + conversation + f"\nUser: {prompt}"
+    contents = f"{conversation}\nUser: {prompt}" if conversation else f"User: {prompt}"
 
-    # Groq Anfrage
+    # Gemini Anfrage
     try:
-        completion = client.chat.completions.create(
-            messages=[{"role": "user", "content": full_prompt}],
-            model="gemma2-9b-it",
-            temperature=0,
+        response = await gemini_client.aio.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=prefix,
+                temperature=0,
+            ),
         )
 
-        answer = completion.choices[0].message.content
+        answer = (response.text or "").strip()
+        if not answer:
+            await ctx.send("Keine Antwort von Gemini erhalten.")
+            return
 
         # Antwort senden, je nach Flag
         if text_only:
@@ -317,7 +384,7 @@ async def ai(ctx, *, prompt: str):
         chat_memory[user_id].append(f"Gloopian: {answer}")
 
     except Exception as e:
-        await ctx.send(f"Fehler bei Groq-Anfrage: {e}")
+        await ctx.send(f"Fehler bei Gemini-Anfrage: {e}")
 
 @bot.command()
 async def commands(ctx):
@@ -342,7 +409,8 @@ async def commands(ctx):
         "?luftdruck - Aktuellen Luftdruck abrufen",
         "?meow - Meow",
         "?michlgeburtstag - Tage bis Michl Geburtstag",
-        "?johannesauto - Tage bis Johannes Auto fahren darf"
+        "?johannesauto - Tage bis Johannes Auto fahren darf",
+        "?trivia - Startet eine Trivia-Frage"
     ]
 
     help_message = "**Verfügbare Commands:**\n" + "\n".join(commands_list)
@@ -414,8 +482,8 @@ async def trivia(ctx):
         await ctx.send(f"⏰ Zeit abgelaufen! Die richtige Antwort war **{data['correct_answer']}**.")
 
 
-try:
-    run_discord_bot()
-except Exception as e:
-    print(f"Ein Fehler ist aufgetreten: {e}")
-    input("Drücke Enter zum Beenden...")
+if __name__ == "__main__":
+    try:
+        run_discord_bot()
+    except Exception as e:
+        print(f"Ein Fehler ist aufgetreten: {e}")

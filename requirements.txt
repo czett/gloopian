@@ -1,5 +1,8 @@
-discord.py
+discord.py[voice]
+davey<0.2.0
 python-dotenv
 aiodns
-asyncio
 PyNaCl
+edge-tts
+requests
+google-genai

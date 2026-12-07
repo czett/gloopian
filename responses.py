@@ -8,11 +8,11 @@ other = [
 ]
 
 
-def handle_response(message) -> str:
-  message = message.lower()
-
-  if message[0] != "!":
+def handle_response(message: str) -> str:
+  if not message or not message.startswith("!"):
     return ""
+
+  message = message[1:].strip().lower()
 
   if message == "deals":
     #return "Halt's Maul"
@@ -23,13 +23,13 @@ def handle_response(message) -> str:
     return "pezetra"
   elif message == "nicole":
     return "random nudes"
-  elif "baypack" in message.lower() or "payback" in message.lower():
+  elif "baypack" in message or "payback" in message:
     return ":eyes:"
-  elif "maul" in message.lower():
+  elif "maul" in message:
     return "Ich schwöre, du kriegst gleich auf die Fresse"
   elif message == "slay" or message == "purr":
     return "PURRRRRRRRR"
-  elif "orp" in message.lower():
+  elif "orp" in message:
     return "pew pew pew pew :boom: :bomb:"
   else:
     return random.choice(other)
